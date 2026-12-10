@@ -19,8 +19,8 @@ def list_iocs(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    q = db.query(GenericIOC).join(SourceConfig).filter(
-        SourceConfig.user_id == user.id,
+    # Threat intel is shared org-wide: every signed-in user sees all ingested data.
+    q = db.query(GenericIOC).filter(
         GenericIOC.severity >= min_severity,
     )
     if source_id:
@@ -38,7 +38,7 @@ def list_events(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    q = db.query(IntelEvent).join(SourceConfig).filter(SourceConfig.user_id == user.id)
+    q = db.query(IntelEvent)
     if source_id:
         q = q.filter(IntelEvent.source_id == source_id)
     total = q.count()
@@ -61,7 +61,7 @@ def list_events(
 @router.get("/events/{event_id}/iocs")
 def event_iocs(event_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     ev = db.query(IntelEvent).join(SourceConfig).filter(
-        IntelEvent.id == event_id, SourceConfig.user_id == user.id
+        IntelEvent.id == event_id
     ).first()
     if not ev:
         return []
@@ -74,7 +74,7 @@ def event_iocs(event_id: int, user: User = Depends(get_current_user), db: Sessio
 
 @router.get("/stats")
 def stats(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    sources = db.query(SourceConfig).filter_by(user_id=user.id).all()
+    sources = db.query(SourceConfig).all()
     ids = [s.id for s in sources]
     total_iocs = db.query(GenericIOC).filter(GenericIOC.source_id.in_(ids)).count() if ids else 0
     total_events = db.query(IntelEvent).filter(IntelEvent.source_id.in_(ids)).count() if ids else 0
@@ -96,7 +96,7 @@ def chart_stats(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    sources = db.query(SourceConfig).filter_by(user_id=user.id).all()
+    sources = db.query(SourceConfig).all()
     ids = [s.id for s in sources]
     
     if not ids:
@@ -153,7 +153,7 @@ def opencti_dashboard_stats(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    sources = db.query(SourceConfig).filter_by(user_id=user.id).all()
+    sources = db.query(SourceConfig).all()
     source_ids = [s.id for s in sources]
 
     total_adversaries = db.query(Adversary).count()

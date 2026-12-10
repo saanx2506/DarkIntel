@@ -5,12 +5,13 @@ from datetime import datetime, timezone
 import csv, io, re, xml.etree.ElementTree as ET
 from ..database import get_db
 from ..models import SourceConfig, User, GenericIOC, IntelEvent
-from ..deps import get_current_user
+from ..deps import require_role
 from ..collectors import COLLECTOR_REGISTRY, SOURCE_METADATA
-from ..services.ingestion import run_ingestion_for_user
+from ..services.ingestion import run_ingestion
 from ..services.enrichment import compute_severity
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
+admin_only = require_role("admin")  # integrations (connectors, feeds, ingestion) are administrator-only
 
 
 class SourceCreate(BaseModel):
@@ -227,17 +228,18 @@ def parse_xml_iocs(text: str):
 
 
 @router.get("/available")
-def available_sources():
+def available_sources(_: User = Depends(admin_only)):
     return SOURCE_METADATA
 
 
 @router.get("", response_model=list[SourceOut])
-def list_sources(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.query(SourceConfig).filter_by(user_id=user.id).all()
+def list_sources(user: User = Depends(admin_only), db: Session = Depends(get_db)):
+    # Integrations are org-wide: every administrator sees and manages all of them.
+    return db.query(SourceConfig).all()
 
 
 @router.post("", response_model=SourceOut)
-def add_source(payload: SourceCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def add_source(payload: SourceCreate, user: User = Depends(admin_only), db: Session = Depends(get_db)):
     if payload.source_type not in SOURCE_METADATA:
         raise HTTPException(400, f"unsupported source_type: {payload.source_type}")
     meta = SOURCE_METADATA[payload.source_type]
@@ -253,8 +255,8 @@ def add_source(payload: SourceCreate, user: User = Depends(get_current_user), db
 
 
 @router.delete("/{source_id}", status_code=204)
-def delete_source(source_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    src = db.query(SourceConfig).filter_by(id=source_id, user_id=user.id).first()
+def delete_source(source_id: int, user: User = Depends(admin_only), db: Session = Depends(get_db)):
+    src = db.query(SourceConfig).filter_by(id=source_id).first()
     if not src:
         raise HTTPException(404, "not found")
     db.delete(src)
@@ -263,35 +265,23 @@ def delete_source(source_id: int, user: User = Depends(get_current_user), db: Se
 
 
 @router.post("/sync")
-async def sync_all(user: User = Depends(get_current_user)):
-    return await run_ingestion_for_user(user.id)
+async def sync_all(user: User = Depends(admin_only)):
+    return await run_ingestion()
 
 
 @router.post("/{source_id}/sync")
-async def sync_one(source_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    src = db.query(SourceConfig).filter_by(id=source_id, user_id=user.id).first()
+async def sync_one(source_id: int, user: User = Depends(admin_only), db: Session = Depends(get_db)):
+    src = db.query(SourceConfig).filter_by(id=source_id).first()
     if not src:
         raise HTTPException(404, "not found")
-    others = db.query(SourceConfig).filter(
-        SourceConfig.user_id == user.id, SourceConfig.id != source_id
-    ).all()
-    saved = [(o, o.is_active) for o in others]
-    for o, _ in saved:
-        o.is_active = False
-    db.commit()
-    try:
-        result = await run_ingestion_for_user(user.id)
-    finally:
-        for o, val in saved:
-            o.is_active = val
-        db.commit()
+    result = await run_ingestion(source_id=src.id)
     return result
 
 
 @router.post("/custom", response_model=SourceOut)
 def create_custom_connector(
     payload: CustomConnectorCreate,
-    user: User = Depends(get_current_user),
+    user: User = Depends(admin_only),
     db: Session = Depends(get_db)
 ):
     type_slug = re.sub(r"[^a-zA-Z0-9_]", "_", payload.name.lower())[:20]
@@ -334,7 +324,7 @@ def create_custom_connector(
 @router.post("/ingest-file")
 async def ingest_iocs_from_file(
     request: Request,
-    user: User = Depends(get_current_user),
+    user: User = Depends(admin_only),
     db: Session = Depends(get_db)
 ):
     filename = "manual_ingest.csv"
@@ -382,7 +372,7 @@ async def ingest_iocs_from_file(
     if not parsed_iocs:
         raise HTTPException(400, "No valid IOCs found in the provided file. Ensure CSV has observable values or XML has indicator nodes.")
 
-    upload_src = db.query(SourceConfig).filter_by(user_id=user.id, source_type="csv_feed").first()
+    upload_src = db.query(SourceConfig).filter_by(source_type="csv_feed").first()
     if not upload_src:
         upload_src = SourceConfig(
             user_id=user.id,

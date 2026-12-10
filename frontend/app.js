@@ -2,15 +2,126 @@ const API = "";
 const TOKEN_KEY = "darkintel.token";
 let chartInstances = {};
 
+const ACTIVITY_KEY = "darkintel.lastActivity";
+let currentUser = null;
+
 const auth = {
   token: () => localStorage.getItem(TOKEN_KEY),
-  set: (t) => localStorage.setItem(TOKEN_KEY, t),
-  clear: () => localStorage.removeItem(TOKEN_KEY),
+  set: (t) => {
+    localStorage.setItem(TOKEN_KEY, t);
+    localStorage.setItem(ACTIVITY_KEY, String(Date.now()));
+  },
+  clear: () => {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(ACTIVITY_KEY);
+  },
   headers: () => {
     const t = auth.token();
     return t ? { Authorization: `Bearer ${t}` } : {};
   },
 };
+
+const ROLE_LABEL = { admin: "Administrator", analyst: "Analyst" };
+const escHtml = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ── Session: 30-min inactivity timeout + sliding token refresh ──
+// The server issues tokens that expire after the idle window; the client
+// renews them only while the analyst is active, so a tab left open (or a
+// browser reopened days later) always lands back on the login screen.
+const session = {
+  idleMs: 30 * 60 * 1000,
+  warnMs: 60 * 1000,
+  refreshing: false,
+  lastTouch: 0,
+
+  lastActivity: () => parseInt(localStorage.getItem(ACTIVITY_KEY) || "0", 10),
+  touch() {
+    const now = Date.now();
+    if (now - this.lastTouch < 5000) return; // throttle writes
+    this.lastTouch = now;
+    localStorage.setItem(ACTIVITY_KEY, String(now));
+  },
+  tokenExpiry() {
+    try {
+      const payload = JSON.parse(atob(auth.token().split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+      return payload.exp * 1000;
+    } catch { return 0; }
+  },
+  isStale() {
+    if (!auth.token()) return true;
+    const now = Date.now();
+    return now - this.lastActivity() >= this.idleMs || now >= this.tokenExpiry();
+  },
+  async refresh() {
+    if (this.refreshing || !auth.token()) return;
+    this.refreshing = true;
+    try {
+      const res = await fetch(`${API}/api/auth/refresh`, { method: "POST", headers: auth.headers() });
+      if (res.ok) localStorage.setItem(TOKEN_KEY, (await res.json()).access_token);
+      else if (res.status === 401) signOut("Your session has expired. Please sign in again.");
+    } catch (_) { /* network blip: retry on next tick */ }
+    finally { this.refreshing = false; }
+  },
+  tick() {
+    const appVisible = !document.getElementById("view-app").classList.contains("hidden");
+    if (!auth.token()) {
+      if (appVisible) signOut("You were signed out in another tab."); // cross-tab logout
+      return;
+    }
+    if (!appVisible) return;
+    const now = Date.now();
+    const idle = now - this.lastActivity();
+    if (idle >= this.idleMs) return signOut("You were signed out after 30 minutes of inactivity.");
+    if (now >= this.tokenExpiry()) return signOut("Your session has expired. Please sign in again.");
+    showIdleWarning(idle >= this.idleMs - this.warnMs ? Math.ceil((this.idleMs - idle) / 1000) : 0);
+    // renew when the token is within 5 min of expiry and the analyst was active recently
+    if (this.tokenExpiry() - now < 5 * 60 * 1000 && idle < 2 * 60 * 1000) this.refresh();
+  },
+};
+
+function showIdleWarning(secondsLeft) {
+  let bar = document.getElementById("idle-warning");
+  if (!secondsLeft) { bar?.remove(); return; }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "idle-warning";
+    bar.className = "idle-warning";
+    bar.innerHTML = `
+      <div><div class="iw-title">Session about to expire</div>
+      <div class="iw-sub">Signing out in <b id="idle-countdown"></b>s due to inactivity.</div></div>
+      <button class="btn-primary" id="idle-stay">Stay signed in</button>`;
+    document.body.appendChild(bar);
+    bar.querySelector("#idle-stay").addEventListener("click", () => {
+      session.lastTouch = 0;
+      session.touch();
+      session.refresh();
+      bar.remove();
+    });
+  }
+  document.getElementById("idle-countdown").textContent = secondsLeft;
+}
+
+function signOut(reason) {
+  auth.clear();
+  currentUser = null;
+  document.querySelectorAll(".admin-only").forEach((el) => el.classList.add("hidden"));
+  document.getElementById("idle-warning")?.remove();
+  window.closeModal?.();
+  window.closeAdversaryDrawer?.();
+  showView("login");
+  const err = document.getElementById("login-error");
+  if (err) {
+    err.textContent = reason || "";
+    err.classList.toggle("hidden", !reason);
+  }
+}
+
+["pointerdown", "keydown", "wheel", "touchstart", "mousemove"].forEach((evt) =>
+  document.addEventListener(evt, () => {
+    if (auth.token() && !document.getElementById("view-app").classList.contains("hidden")) session.touch();
+  }, { passive: true })
+);
+setInterval(() => session.tick(), 1000);
 
 async function apiFetch(path, options = {}) {
   const res = await fetch(API + path, {
@@ -18,13 +129,13 @@ async function apiFetch(path, options = {}) {
     headers: { ...auth.headers(), ...options.headers },
   });
   if (res.status === 401) {
-    auth.clear();
-    showView("login");
+    signOut("Your session has expired. Please sign in again.");
     throw new Error("Session expired.");
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || `${res.status} ${res.statusText}`);
+    const detail = Array.isArray(err.detail) ? err.detail.map((d) => d.msg).join("; ") : err.detail;
+    throw new Error(detail || `${res.status} ${res.statusText}`);
   }
   if (res.status === 204) return null;
   return res.json();
@@ -105,7 +216,11 @@ async function route() {
       await renderSearch(content);
     } else if (path === "integrations") {
       document.getElementById("page-title").textContent = "Connectors & Integrations";
-      await renderIntegrations(content);
+      if (!isAdmin()) renderAccessDenied(content, "manage integrations, feeds or IOC ingestion");
+      else await renderIntegrations(content);
+    } else if (path === "users") {
+      document.getElementById("page-title").textContent = "User Management";
+      await renderUsers(content);
     }
   } catch (err) {
     content.innerHTML = `<div style="color:var(--danger);padding:20px">${err.message}</div>`;
@@ -167,36 +282,36 @@ window.toggleNotificationsDrawer = () => {
     'System & Telemetry Notifications',
     `
       <div style="display:flex; flex-direction:column; gap:10px;">
-        <div style="background:#070c14; border:1px solid #1a2538; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
+        <div style="background:#0b0812; border:1px solid #261d38; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
           <div style="font-size:16px;">⚡</div>
           <div>
             <div style="font-size:12px; font-weight:600; color:#fff;">URLhaus Feed Synchronized</div>
-            <div style="font-size:11px; color:#94a3b8; margin-top:2px;">3,880 active payload URLs and malicious binaries ingested into the local observable store.</div>
-            <div style="font-size:10px; color:#64748b; margin-top:4px;">Today at 02:28 • Ingestion Engine</div>
+            <div style="font-size:11px; color:#a39cb8; margin-top:2px;">3,880 active payload URLs and malicious binaries ingested into the local observable store.</div>
+            <div style="font-size:10px; color:#6e6787; margin-top:4px;">Today at 02:28 • Ingestion Engine</div>
           </div>
         </div>
-        <div style="background:#070c14; border:1px solid #1a2538; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
+        <div style="background:#0b0812; border:1px solid #261d38; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
           <div style="font-size:16px;">🛡️</div>
           <div>
             <div style="font-size:12px; font-weight:600; color:#fff;">AlienVault OTX Pulse Sync Complete</div>
-            <div style="font-size:11px; color:#94a3b8; margin-top:2px;">60 community threat pulses and indicator references updated.</div>
-            <div style="font-size:10px; color:#64748b; margin-top:4px;">Today at 02:28 • AlienVault Connector</div>
+            <div style="font-size:11px; color:#a39cb8; margin-top:2px;">60 community threat pulses and indicator references updated.</div>
+            <div style="font-size:10px; color:#6e6787; margin-top:4px;">Today at 02:28 • AlienVault Connector</div>
           </div>
         </div>
-        <div style="background:#070c14; border:1px solid #1a2538; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
+        <div style="background:#0b0812; border:1px solid #261d38; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
           <div style="font-size:16px;">☣️</div>
           <div>
             <div style="font-size:12px; font-weight:600; color:#fff;">Adversary Cluster Sync: 4,222 Entities</div>
-            <div style="font-size:11px; color:#94a3b8; margin-top:2px;">MISP Galaxy and MITRE intrusion sets synchronized via GitHub commit tracking.</div>
-            <div style="font-size:10px; color:#64748b; margin-top:4px;">Automatic Sync Active • DarkIntel Core</div>
+            <div style="font-size:11px; color:#a39cb8; margin-top:2px;">MISP Galaxy and MITRE intrusion sets synchronized via GitHub commit tracking.</div>
+            <div style="font-size:10px; color:#6e6787; margin-top:4px;">Automatic Sync Active • DarkIntel Core</div>
           </div>
         </div>
-        <div style="background:#070c14; border:1px solid #1a2538; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
+        <div style="background:#0b0812; border:1px solid #261d38; border-radius:6px; padding:12px 14px; display:flex; gap:12px; align-items:flex-start;">
           <div style="font-size:16px;">🚨</div>
           <div>
             <div style="font-size:12px; font-weight:600; color:#f87171;">Critical Threat Alert</div>
-            <div style="font-size:11px; color:#94a3b8; margin-top:2px;">3,921 observables tagged as Critical Severity (≥ 8.0) across DEVPOPPER and SalatStealer.</div>
-            <div style="font-size:10px; color:#64748b; margin-top:4px;">SOC High-Priority • Real-Time Telemetry</div>
+            <div style="font-size:11px; color:#a39cb8; margin-top:2px;">3,921 observables tagged as Critical Severity (≥ 8.0) across DEVPOPPER and SalatStealer.</div>
+            <div style="font-size:10px; color:#6e6787; margin-top:4px;">SOC High-Priority • Real-Time Telemetry</div>
           </div>
         </div>
       </div>
@@ -402,7 +517,7 @@ function renderDashboardBodyHTML(curDash, data) {
           </div>
 
           <!-- Card 2: Automated Ingestion Feeds -->
-          <div class="cyber-trio-card" style="cursor:pointer;" onclick="location.hash='#/integrations'">
+          <div class="cyber-trio-card" ${isAdmin() ? `style="cursor:pointer;" onclick="location.hash='#/integrations'"` : ""}>
             <div class="trio-card-header">
               <span class="trio-card-title" style="color:#34d399;">AUTOMATED INTEL FEEDS</span>
               <span class="trio-badge-green">100% OPERATIONAL</span>
@@ -414,10 +529,10 @@ function renderDashboardBodyHTML(curDash, data) {
           <!-- Card 3: Tracked Adversary Clusters -->
           <div class="cyber-trio-card" style="cursor:pointer;" onclick="location.hash='#/adversaries'">
             <div class="trio-card-header">
-              <span class="trio-card-title" style="color:#c084fc;">TRACKED ADVERSARIES</span>
+              <span class="trio-card-title" style="color:#e879f9;">TRACKED ADVERSARIES</span>
               <span class="trio-badge-blue">MISP GALAXY</span>
             </div>
-            <div class="trio-stat-val" style="color:#c084fc;">${adversariesCount}</div>
+            <div class="trio-stat-val" style="color:#e879f9;">${adversariesCount}</div>
             <div class="trio-sub">Nation-State & Cybercrime Threat Groups →</div>
           </div>
         </div>
@@ -448,10 +563,10 @@ async function renderDashboard(container) {
     <div class="darkintel-dash-toolbar" style="justify-content:flex-end;">
       <div class="dash-controls-right">
         ${renderTimeframeButtons()}
-        <button class="topbar-action-pill" onclick="window.openIngestIOCsModal()" title="Ingest Threat Indicators (CSV / XML)">
+        ${isAdmin() ? `<button class="topbar-action-pill" onclick="window.openIngestIOCsModal()" title="Ingest Threat Indicators (CSV / XML)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           <span>Ingest IOCs</span>
-        </button>
+        </button>` : ""}
       </div>
     </div>
     ${renderDashboardBodyHTML(curDash, data)}
@@ -468,7 +583,7 @@ async function renderCustomDashboards(container) {
       <div class="intel-panel" style="max-width:560px; margin:60px auto; text-align:center; padding:40px 28px;">
         <div style="font-size:32px; margin-bottom:12px;">📊</div>
         <div style="font-size:16px; font-weight:700; color:#fff; margin-bottom:8px;">No Custom Dashboards</div>
-        <div style="font-size:13px; color:#94a3b8; margin-bottom:24px; line-height:1.5;">
+        <div style="font-size:13px; color:#a39cb8; margin-bottom:24px; line-height:1.5;">
           You haven't created any custom dashboards yet. Create one and choose the exact widgets you want to ingest.
         </div>
         <button class="btn-primary" style="width:auto; padding:10px 20px; font-size:13px;" onclick="window.openCreateDashboardModal()">
@@ -517,7 +632,7 @@ async function renderCustomDashboards(container) {
     ${curDash.widgets.length === 0 ? `
       <div class="intel-panel" style="max-width:520px; margin:48px auto; text-align:center; padding:32px 24px;">
         <div style="font-size:15px; font-weight:700; color:#fff; margin-bottom:8px;">No Widgets Selected</div>
-        <div style="font-size:12px; color:#94a3b8; margin-bottom:18px;">Add widgets to customize "${curDash.name}".</div>
+        <div style="font-size:12px; color:#a39cb8; margin-bottom:18px;">Add widgets to customize "${curDash.name}".</div>
         <button class="btn-primary" style="width:auto; padding:8px 16px; font-size:12px;" onclick="window.openAddWidgetModal()">⚙️ Add Widgets</button>
       </div>
     ` : renderDashboardBodyHTML(curDash, data)}
@@ -538,7 +653,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
       <div class="intel-panel span-2" id="widget-ioc_velocity">
         <div class="intel-panel-header">
           <span class="intel-panel-title">
-            <span style="color:#0ea5e9;">⚡</span> IOC Ingestion Velocity (Daily Telemetry Stream)
+            <span style="color:#9d6bff;">⚡</span> IOC Ingestion Velocity (Daily Telemetry Stream)
           </span>
           <div class="intel-panel-actions">
             <button class="widget-btn-icon" title="Export Ingestion Data" onclick="window.exportDashboardTelemetry()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
@@ -561,7 +676,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
       <div class="intel-panel span-1" id="widget-ioc_types">
         <div class="intel-panel-header">
           <span class="intel-panel-title">
-            <span style="color:#38bdf8;">📊</span> Observable Categories
+            <span style="color:#b99aff;">📊</span> Observable Categories
           </span>
           <div class="intel-panel-actions">
             ${!isReadOnly ? `<button class="widget-btn-icon" onclick="window.removeWidgetFromDashboard('ioc_types')" title="Remove">✕</button>` : ''}
@@ -571,15 +686,15 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
           <div style="display:flex; flex-direction:column; justify-content:center; height:100%; gap:12px;">
             ${data.by_type.map(t => {
               const pct = ((t.count / totalTypes) * 100).toFixed(1);
-              let color = "#0ea5e9";
-              if (t.type === "url") color = "#0ea5e9";
-              if (t.type === "domain") color = "#38bdf8";
-              if (t.type === "hash") color = "#a855f7";
+              let color = "#9d6bff";
+              if (t.type === "url") color = "#9d6bff";
+              if (t.type === "domain") color = "#2ee6b6";
+              if (t.type === "hash") color = "#d946ef";
               if (t.type === "ip") color = "#f59e0b";
               return `
                 <div class="sector-item" style="margin-bottom:0; cursor:pointer;" onclick="window.setIOCType('${t.type}')" title="Filter ${t.name} in Indicators">
                   <div class="sector-header">
-                    <span style="font-weight:600; color:#cbd5e1; display:flex; align-items:center; gap:6px;">
+                    <span style="font-weight:600; color:#d6d0e6; display:flex; align-items:center; gap:6px;">
                       <span style="width:8px; height:8px; border-radius:50%; background:${color}; display:inline-block; box-shadow:0 0 6px ${color};"></span>
                       ${t.name}
                     </span>
@@ -616,10 +731,10 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
                 <div class="widget-item-row">
                   <div class="widget-item-left">
                     <span style="font-size:14px;">☣️</span>
-                    <span style="color:#f1f5f9; font-weight:600;">${m.name}</span>
+                    <span style="color:#f3f0f9; font-weight:600;">${m.name}</span>
                   </div>
                   <div style="display:flex; align-items:center; gap:8px;">
-                    <span style="font-family:var(--font-mono); font-size:11px; color:#cbd5e1;">${m.count} detections</span>
+                    <span style="font-family:var(--font-mono); font-size:11px; color:#d6d0e6;">${m.count} detections</span>
                     <span class="threat-score-pill" style="${m.severity === 'CRITICAL' ? 'background:rgba(239,68,68,0.15);color:#f87171;' : ''}">${m.severity}</span>
                   </div>
                 </div>
@@ -628,8 +743,8 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
           ` : `
             <div class="widget-empty-state">
               <span style="font-size:20px; opacity:0.6;">🛡️</span>
-              <span style="font-weight:600; color:#94a3b8;">No Severe Malware Signatures</span>
-              <span style="font-size:11px; color:#64748b;">Perimeter feeds reporting clean binary execution.</span>
+              <span style="font-weight:600; color:#a39cb8;">No Severe Malware Signatures</span>
+              <span style="font-size:11px; color:#6e6787;">Perimeter feeds reporting clean binary execution.</span>
             </div>
           `}
         </div>
@@ -652,13 +767,13 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
         <div class="intel-panel-body">
           <div style="display:flex; flex-direction:column; justify-content:center; height:100%; gap:14px;">
             ${data.by_source.map(s => `
-              <div class="sector-item" style="margin-bottom:0; cursor:pointer;" onclick="location.hash='#/integrations'" title="Configure ${s.name}">
+              <div class="sector-item" style="margin-bottom:0;${isAdmin() ? ` cursor:pointer;" onclick="location.hash='#/integrations'" title="Configure ${s.name}` : ""}">
                 <div class="sector-header">
                   <span style="font-weight:600; color:#fff;">${s.name} <span class="badge source" style="font-size:10px; margin-left:6px;">${s.type}</span></span>
                   <span class="sector-count">${s.count.toLocaleString()} IOCs (${s.percentage}%)</span>
                 </div>
                 <div class="sector-bar-bg">
-                  <div class="sector-bar-fill" style="width: ${s.percentage}%; background: #0ea5e9;"></div>
+                  <div class="sector-bar-fill" style="width: ${s.percentage}%; background: #9d6bff;"></div>
                 </div>
               </div>
             `).join("")}
@@ -674,7 +789,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
       <div class="intel-panel" id="widget-threats">
         <div class="intel-panel-header">
           <span class="intel-panel-title">
-            <span style="color:#c084fc;">🎯</span> Correlated Threat Actors
+            <span style="color:#e879f9;">🎯</span> Correlated Threat Actors
           </span>
           <div class="intel-panel-actions">
             ${!isReadOnly ? `<button class="widget-btn-icon" onclick="window.removeWidgetFromDashboard('threats')" title="Remove">✕</button>` : ''}
@@ -699,8 +814,8 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
           ` : `
             <div class="widget-empty-state">
               <span style="font-size:20px; opacity:0.6;">👤</span>
-              <span style="font-weight:600; color:#94a3b8;">Adversary Tracking Synchronized</span>
-              <span style="font-size:11px; color:#64748b;">4,222 MISP Galaxy clusters active.</span>
+              <span style="font-weight:600; color:#a39cb8;">Adversary Tracking Synchronized</span>
+              <span style="font-size:11px; color:#6e6787;">4,222 MISP Galaxy clusters active.</span>
             </div>
           `}
         </div>
@@ -730,7 +845,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
                     <span class="sector-count">${v.count} targets (${v.percentage}%)</span>
                   </div>
                   <div class="sector-bar-bg">
-                    <div class="sector-bar-fill" style="width: ${v.percentage}%; background: ${v.color || '#0ea5e9'};"></div>
+                    <div class="sector-bar-fill" style="width: ${v.percentage}%; background: ${v.color || '#9d6bff'};"></div>
                   </div>
                 </div>
               `).join("")}
@@ -738,8 +853,8 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
           ` : `
             <div class="widget-empty-state">
               <span style="font-size:20px; opacity:0.6;">🌐</span>
-              <span style="font-weight:600; color:#94a3b8;">Awaiting Vertical Telemetry</span>
-              <span style="font-size:11px; color:#64748b;">Cross-sector attribution updating.</span>
+              <span style="font-weight:600; color:#a39cb8;">Awaiting Vertical Telemetry</span>
+              <span style="font-size:11px; color:#6e6787;">Cross-sector attribution updating.</span>
             </div>
           `}
         </div>
@@ -784,7 +899,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
       <div class="intel-panel span-2" id="widget-recent_iocs">
         <div class="intel-panel-header">
           <span class="intel-panel-title">
-            <span style="color:#38bdf8;">📥</span> Live Indicator Stream
+            <span style="color:#b99aff;">📥</span> Live Indicator Stream
           </span>
           <div class="intel-panel-actions">
             ${!isReadOnly ? `<button class="widget-btn-icon" onclick="window.removeWidgetFromDashboard('recent_iocs')" title="Remove">✕</button>` : ''}
@@ -793,19 +908,19 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
         <div class="intel-panel-body" style="padding:0; overflow-x:auto;">
           <table style="width:100%; border-collapse:collapse; font-size:11px;">
             <thead>
-              <tr style="border-bottom:1px solid #1a2538; background:#070c14;">
-                <th style="padding:8px 12px; text-align:left; color:#94a3b8;">Type</th>
-                <th style="padding:8px 12px; text-align:left; color:#94a3b8;">Observable Value</th>
-                <th style="padding:8px 12px; text-align:left; color:#94a3b8;">Malware</th>
-                <th style="padding:8px 12px; text-align:right; color:#94a3b8;">Severity</th>
+              <tr style="border-bottom:1px solid #261d38; background:#0b0812;">
+                <th style="padding:8px 12px; text-align:left; color:#a39cb8;">Type</th>
+                <th style="padding:8px 12px; text-align:left; color:#a39cb8;">Observable Value</th>
+                <th style="padding:8px 12px; text-align:left; color:#a39cb8;">Malware</th>
+                <th style="padding:8px 12px; text-align:right; color:#a39cb8;">Severity</th>
               </tr>
             </thead>
             <tbody>
               ${data.recent_iocs.map(r => `
-                <tr style="border-bottom:1px solid #121c2e;">
+                <tr style="border-bottom:1px solid #1a1426;">
                   <td style="padding:7px 12px;"><span class="badge source" style="font-size:10px;">${r.type}</span></td>
-                  <td style="padding:7px 12px; font-family:var(--font-mono); color:#38bdf8; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${r.value}</td>
-                  <td style="padding:7px 12px; color:#cbd5e1;">${r.malware}</td>
+                  <td style="padding:7px 12px; font-family:var(--font-mono); color:#b99aff; max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${r.value}</td>
+                  <td style="padding:7px 12px; color:#d6d0e6;">${r.malware}</td>
                   <td style="padding:7px 12px; text-align:right;"><span class="threat-score-pill">${r.severity}</span></td>
                 </tr>
               `).join("")}
@@ -831,19 +946,19 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
         <div class="intel-panel-body">
           <div style="display:flex; flex-direction:column; gap:8px;">
             <div class="widget-item-row">
-              <span style="font-family:var(--font-mono); color:#38bdf8;">182.116.37.224:55824</span>
+              <span style="font-family:var(--font-mono); color:#b99aff;">182.116.37.224:55824</span>
               <span class="threat-score-pill">8.5 • Mozi</span>
             </div>
             <div class="widget-item-row">
-              <span style="font-family:var(--font-mono); color:#38bdf8;">115.49.234.44:51532</span>
+              <span style="font-family:var(--font-mono); color:#b99aff;">115.49.234.44:51532</span>
               <span class="threat-score-pill">8.5 • Mozi</span>
             </div>
             <div class="widget-item-row">
-              <span style="font-family:var(--font-mono); color:#38bdf8;">210.208.116.107:51426</span>
+              <span style="font-family:var(--font-mono); color:#b99aff;">210.208.116.107:51426</span>
               <span class="threat-score-pill">8.5 • Mirai</span>
             </div>
             <div class="widget-item-row">
-              <span style="font-family:var(--font-mono); color:#38bdf8;">115.50.67.134:45696</span>
+              <span style="font-family:var(--font-mono); color:#b99aff;">115.50.67.134:45696</span>
               <span class="threat-score-pill">8.5 • SalatStealer</span>
             </div>
           </div>
@@ -858,7 +973,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
       <div class="intel-panel" id="widget-countries">
         <div class="intel-panel-header">
           <span class="intel-panel-title">
-            <span style="color:#38bdf8;">🌍</span> Geo Attribution & Targeting
+            <span style="color:#b99aff;">🌍</span> Geo Attribution & Targeting
           </span>
           <div class="intel-panel-actions">
             ${!isReadOnly ? `<button class="widget-btn-icon" onclick="window.removeWidgetFromDashboard('countries')" title="Remove">✕</button>` : ''}
@@ -871,10 +986,10 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
                 <div class="widget-item-row">
                   <div class="widget-item-left">
                     <span class="country-badge-iso">${c.code}</span>
-                    <span style="color:#cbd5e1; font-weight:500;">${c.name}</span>
+                    <span style="color:#d6d0e6; font-weight:500;">${c.name}</span>
                   </div>
                   <div style="display:flex; align-items:center; gap:8px;">
-                    <span style="font-family:var(--font-mono); font-size:11px; color:#64748b;">${c.count} targets</span>
+                    <span style="font-family:var(--font-mono); font-size:11px; color:#6e6787;">${c.count} targets</span>
                     <span class="threat-score-pill">${c.percentage}%</span>
                   </div>
                 </div>
@@ -883,8 +998,8 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
           ` : `
             <div class="widget-empty-state">
               <span style="font-size:20px; opacity:0.6;">🗺️</span>
-              <span style="font-weight:600; color:#94a3b8;">Global Telemetry Attributed</span>
-              <span style="font-size:11px; color:#64748b;">Cross-border observable geo correlation online.</span>
+              <span style="font-weight:600; color:#a39cb8;">Global Telemetry Attributed</span>
+              <span style="font-size:11px; color:#6e6787;">Cross-border observable geo correlation online.</span>
             </div>
           `}
         </div>
@@ -911,7 +1026,7 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
                 <div class="widget-item-row">
                   <div class="widget-item-left">
                     <div>
-                      <div style="color:#f1f5f9; font-weight:600;">${v.name}</div>
+                      <div style="color:#f3f0f9; font-weight:600;">${v.name}</div>
                       <div class="threat-type-tag" style="font-family:var(--font-mono); font-size:10px;">${v.ref}</div>
                     </div>
                   </div>
@@ -922,8 +1037,8 @@ function renderWidgetsHTML(widgets, data, isReadOnly) {
           ` : `
             <div class="widget-empty-state">
               <span style="font-size:20px; opacity:0.6;">🔍</span>
-              <span style="font-weight:600; color:#94a3b8;">No CVE Exploits Flagged</span>
-              <span style="font-size:11px; color:#64748b;">MITRE ATT&CK patterns synchronized.</span>
+              <span style="font-weight:600; color:#a39cb8;">No CVE Exploits Flagged</span>
+              <span style="font-size:11px; color:#6e6787;">MITRE ATT&CK patterns synchronized.</span>
             </div>
           `}
         </div>
@@ -947,6 +1062,10 @@ function renderIOCVelocityChart(timelineData) {
   ];
 
   const ctx = canvas.getContext("2d");
+  const fillGrad = ctx.createLinearGradient(0, 0, 0, canvas.parentElement.clientHeight || 230);
+  fillGrad.addColorStop(0, 'rgba(157,107,255,0.32)');
+  fillGrad.addColorStop(0.6, 'rgba(157,107,255,0.06)');
+  fillGrad.addColorStop(1, 'rgba(157,107,255,0)');
   chartInstances.ioc_velocity = new Chart(ctx, {
     type: 'line',
     data: {
@@ -954,36 +1073,45 @@ function renderIOCVelocityChart(timelineData) {
       datasets: [{
         label: 'Ingested IOCs',
         data: items.map(d => d.count),
-        borderColor: '#0ea5e9',
-        borderWidth: 2.5,
-        backgroundColor: 'rgba(14, 165, 233, 0.12)',
+        borderColor: '#9d6bff',
+        borderWidth: 1.75,
+        backgroundColor: fillGrad,
         fill: true,
-        tension: 0.25,
-        pointRadius: 4,
-        pointBackgroundColor: '#0ea5e9',
-        pointBorderColor: '#0a111f',
-        pointBorderWidth: 2,
+        tension: 0,
+        pointRadius: 2.5,
+        pointBackgroundColor: '#0d0a14',
+        pointBorderColor: '#b99aff',
+        pointBorderWidth: 1.5,
         pointHoverRadius: 6,
+        pointHoverBackgroundColor: '#2ee6b6',
+        pointHoverBorderColor: '#0d0a14',
       }]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
       plugins: {
         legend: { display: false },
         tooltip: {
-          backgroundColor: '#0d1626',
-          titleColor: '#fff',
-          bodyColor: '#38bdf8',
-          borderColor: '#1e304f',
+          backgroundColor: '#0d0a14',
+          titleColor: '#a39cb8',
+          bodyColor: '#ece8f5',
+          borderColor: '#9d6bff',
           borderWidth: 1,
+          cornerRadius: 2,
+          padding: 10,
+          displayColors: false,
+          titleFont: { family: 'IBM Plex Mono', size: 10 },
+          bodyFont: { family: 'IBM Plex Mono', size: 12, weight: '600' },
+          callbacks: { label: (c) => `${c.parsed.y.toLocaleString()} IOCs ingested` }
         }
       },
       scales: {
         y: {
           beginAtZero: false,
           ticks: {
-            color: '#64748b',
+            color: '#6e6787',
             font: { size: 10 }
           },
           grid: {
@@ -993,7 +1121,7 @@ function renderIOCVelocityChart(timelineData) {
         },
         x: {
           ticks: {
-            color: '#64748b',
+            color: '#6e6787',
             font: { size: 10 }
           },
           grid: {
@@ -1017,17 +1145,17 @@ window.openCreateDashboardModal = () => {
   window.openModal(
     'Create New Custom Dashboard',
     `
-      <div style="font-size:12px; color:#94a3b8; margin-bottom:14px;">
+      <div style="font-size:12px; color:#a39cb8; margin-bottom:14px;">
         Name your dashboard and select the exact widgets you want to ingest.
       </div>
       <div class="form-group" style="margin-bottom:16px;">
-        <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:6px;">Dashboard Name</label>
+        <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:6px;">Dashboard Name</label>
         <input type="text" id="new-dash-name" placeholder="e.g. Network C2 Telemetry or Ransomware Activity" required
-          style="width:100%; padding:10px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:13px;">
+          style="width:100%; padding:10px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:13px;">
       </div>
       <div class="form-group" style="margin-bottom:8px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-          <label style="font-size:11px; font-weight:600; color:#cbd5e1;">Select Widgets to Ingest</label>
+          <label style="font-size:11px; font-weight:600; color:#d6d0e6;">Select Widgets to Ingest</label>
           <div style="display:flex; gap:8px;">
             <button type="button" class="btn-secondary" style="font-size:10px; padding:3px 8px;" onclick="window.toggleAllCreateWidgets(true)">Select All</button>
             <button type="button" class="btn-secondary" style="font-size:10px; padding:3px 8px;" onclick="window.toggleAllCreateWidgets(false)">Clear All</button>
@@ -1038,14 +1166,14 @@ window.openCreateDashboardModal = () => {
             const catLabel = item.category === "ioc" ? "IOC" : item.category === "threat" ? "THREAT" : "SOURCE";
             const catBadgeClass = item.category === "ioc" ? "badge-blue" : item.category === "threat" ? "badge-red" : "badge-green";
             return `
-              <label style="display:flex; align-items:flex-start; gap:10px; padding:10px 12px; background:#0b1322; border:1px solid #1a2538; border-radius:8px; cursor:pointer;">
-                <input type="checkbox" name="new-dash-widget" value="${item.id}" style="margin-top:3px; accent-color:#0ea5e9;">
+              <label style="display:flex; align-items:flex-start; gap:10px; padding:10px 12px; background:#120e1b; border:1px solid #261d38; border-radius:8px; cursor:pointer;">
+                <input type="checkbox" name="new-dash-widget" value="${item.id}" style="margin-top:3px; accent-color:#9d6bff;">
                 <div style="flex:1;">
                   <div style="display:flex; align-items:center; gap:8px;">
                     <span class="card-badge ${catBadgeClass}" style="font-size:9px;">${catLabel}</span>
                     <span style="font-size:12px; font-weight:600; color:#fff;">${item.title}</span>
                   </div>
-                  <div style="font-size:11px; color:#94a3b8; margin-top:2px;">${item.desc}</div>
+                  <div style="font-size:11px; color:#a39cb8; margin-top:2px;">${item.desc}</div>
                 </div>
               </label>
             `;
@@ -1143,7 +1271,7 @@ window.openAddWidgetModal = (filterCat = "all") => {
   window.openModal(
     'Customize Dashboard — Threat & IOC Widgets',
     `
-      <div style="font-size:12px; color:#94a3b8; margin-bottom:12px;">
+      <div style="font-size:12px; color:#a39cb8; margin-bottom:12px;">
         Curate telemetry widgets on <strong>${cur.name}</strong> by Threat and IOC categories:
       </div>
 
@@ -1164,13 +1292,13 @@ window.openAddWidgetModal = (filterCat = "all") => {
           if (item.category === "source") { catLabel = "Feed Source"; catBadgeClass = "badge-green"; }
 
           return `
-            <div style="background:#070c14; border:1px solid #1a2538; border-radius:6px; padding:12px 14px; display:flex; align-items:center; justify-content:space-between;">
+            <div style="background:#0b0812; border:1px solid #261d38; border-radius:6px; padding:12px 14px; display:flex; align-items:center; justify-content:space-between;">
               <div style="padding-right:12px;">
                 <div style="display:flex; align-items:center; gap:8px;">
                   <span class="card-badge ${catBadgeClass}" style="font-size:9px;">${catLabel}</span>
                   <span style="font-size:13px; font-weight:600; color:#fff;">${item.title}</span>
                 </div>
-                <div style="font-size:11px; color:#94a3b8; margin-top:3px;">${item.desc}</div>
+                <div style="font-size:11px; color:#a39cb8; margin-top:3px;">${item.desc}</div>
               </div>
               <button class="btn-secondary" style="font-size:11px; padding:5px 12px; flex-shrink:0; ${isAdded ? 'border-color:#10b981; color:#10b981;' : ''}" 
                 onclick="window.toggleWidgetInDashboard('${item.id}')">
@@ -1709,7 +1837,7 @@ async function renderSearch(container) {
         <button class="search-tab active" data-tab="es" style="padding:10px 20px; background:none; border:none; color:#fff; cursor:pointer; font-size:12px; font-weight:600; border-bottom:2px solid var(--accent);">
           🔍 Elasticsearch (Local Intel)
         </button>
-        <button class="search-tab" data-tab="providers" style="padding:10px 20px; background:none; border:none; color:#94a3b8; cursor:pointer; font-size:12px; border-bottom:2px solid transparent;">
+        <button class="search-tab" data-tab="providers" style="padding:10px 20px; background:none; border:none; color:#a39cb8; cursor:pointer; font-size:12px; border-bottom:2px solid transparent;">
           🌐 External Providers (APIs)
         </button>
       </div>
@@ -1725,7 +1853,7 @@ async function renderSearch(container) {
       activeTab = tab.dataset.tab;
       document.querySelectorAll(".search-tab").forEach(t => {
         t.style.borderBottomColor = "transparent";
-        t.style.color = "#94a3b8";
+        t.style.color = "#a39cb8";
         t.classList.remove("active");
       });
       tab.style.borderBottomColor = "var(--accent)";
@@ -1765,8 +1893,8 @@ async function runESSearch(term, resultsDiv) {
       resultsDiv.innerHTML = `
         <div class="intel-panel" style="text-align:center; padding:40px;">
           <div style="font-size:24px; margin-bottom:8px;">🔍</div>
-          <div style="font-size:14px; color:#94a3b8;">No results found for <strong style="color:#fff;">"${term}"</strong></div>
-          <div style="font-size:12px; color:#64748b; margin-top:4px;">Try a different query or check the External Providers tab.</div>
+          <div style="font-size:14px; color:#a39cb8;">No results found for <strong style="color:#fff;">"${term}"</strong></div>
+          <div style="font-size:12px; color:#6e6787; margin-top:4px;">Try a different query or check the External Providers tab.</div>
         </div>
       `;
       return;
@@ -1774,7 +1902,7 @@ async function runESSearch(term, resultsDiv) {
 
     let html = `
       <div style="margin-bottom:16px; display:flex; gap:12px; align-items:center;">
-        <span style="font-size:13px; color:#94a3b8;">Found <strong style="color:#fff;">${data.total}</strong> results</span>
+        <span style="font-size:13px; color:#a39cb8;">Found <strong style="color:#fff;">${data.total}</strong> results</span>
         <span class="card-badge badge-blue" style="font-size:10px;">IOCs: ${data.iocs.length}</span>
         <span class="card-badge badge-green" style="font-size:10px;">Events: ${data.events.length}</span>
         <span class="card-badge badge-red" style="font-size:10px;">Adversaries: ${data.adversaries.length}</span>
@@ -1786,19 +1914,19 @@ async function runESSearch(term, resultsDiv) {
       html += `
         <div class="intel-panel" style="margin-bottom:16px;">
           <div class="intel-panel-header">
-            <span class="intel-panel-title"><span style="color:#0ea5e9;">⚡</span> Indicators of Compromise (${data.iocs.length})</span>
+            <span class="intel-panel-title"><span style="color:#9d6bff;">⚡</span> Indicators of Compromise (${data.iocs.length})</span>
           </div>
           <div class="intel-panel-body" style="padding:0;">
             <table style="width:100%; font-size:12px; border-collapse:collapse;">
               <thead>
                 <tr style="border-bottom:1px solid var(--border);">
-                  <th style="padding:10px 12px; text-align:left; color:#94a3b8; font-weight:600;">Value</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Type</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Threat</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Malware</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Severity</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Source</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Score</th>
+                  <th style="padding:10px 12px; text-align:left; color:#a39cb8; font-weight:600;">Value</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Type</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Threat</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Malware</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Severity</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Source</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Score</th>
                 </tr>
               </thead>
               <tbody>
@@ -1808,11 +1936,11 @@ async function runESSearch(term, resultsDiv) {
                     <tr style="border-bottom:1px solid rgba(255,255,255,0.04);">
                       <td style="padding:8px 12px; color:#fff; font-family:monospace; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${ioc.value}">${ioc.value}</td>
                       <td style="padding:8px;"><span class="card-badge badge-blue" style="font-size:10px;">${ioc.ioc_type || "-"}</span></td>
-                      <td style="padding:8px; color:#94a3b8;">${ioc.threat_type || "-"}</td>
-                      <td style="padding:8px; color:#c084fc;">${ioc.malware || "-"}</td>
+                      <td style="padding:8px; color:#a39cb8;">${ioc.threat_type || "-"}</td>
+                      <td style="padding:8px; color:#e879f9;">${ioc.malware || "-"}</td>
                       <td style="padding:8px;"><span style="color:${sevColor}; font-weight:700;">${ioc.severity}</span></td>
-                      <td style="padding:8px; color:#94a3b8;">${ioc.source_name || "-"}</td>
-                      <td style="padding:8px; color:#38bdf8;">${ioc._score?.toFixed(1) || "-"}</td>
+                      <td style="padding:8px; color:#a39cb8;">${ioc.source_name || "-"}</td>
+                      <td style="padding:8px; color:#b99aff;">${ioc._score?.toFixed(1) || "-"}</td>
                     </tr>
                   `;
                 }).join("")}
@@ -1834,21 +1962,21 @@ async function runESSearch(term, resultsDiv) {
             <table style="width:100%; font-size:12px; border-collapse:collapse;">
               <thead>
                 <tr style="border-bottom:1px solid var(--border);">
-                  <th style="padding:10px 12px; text-align:left; color:#94a3b8; font-weight:600;">Title</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Organization</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Threat Level</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Date</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Score</th>
+                  <th style="padding:10px 12px; text-align:left; color:#a39cb8; font-weight:600;">Title</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Organization</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Threat Level</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Date</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Score</th>
                 </tr>
               </thead>
               <tbody>
                 ${data.events.map(evt => `
                   <tr style="border-bottom:1px solid rgba(255,255,255,0.04);">
                     <td style="padding:8px 12px; color:#fff; max-width:350px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${evt.title}">${evt.title}</td>
-                    <td style="padding:8px; color:#94a3b8;">${evt.organization || "-"}</td>
+                    <td style="padding:8px; color:#a39cb8;">${evt.organization || "-"}</td>
                     <td style="padding:8px;"><span class="card-badge badge-red" style="font-size:10px;">${evt.threat_level || "-"}</span></td>
-                    <td style="padding:8px; color:#64748b;">${evt.date || "-"}</td>
-                    <td style="padding:8px; color:#38bdf8;">${evt._score?.toFixed(1) || "-"}</td>
+                    <td style="padding:8px; color:#6e6787;">${evt.date || "-"}</td>
+                    <td style="padding:8px; color:#b99aff;">${evt._score?.toFixed(1) || "-"}</td>
                   </tr>
                 `).join("")}
               </tbody>
@@ -1863,17 +1991,17 @@ async function runESSearch(term, resultsDiv) {
       html += `
         <div class="intel-panel" style="margin-bottom:16px;">
           <div class="intel-panel-header">
-            <span class="intel-panel-title"><span style="color:#c084fc;">🎯</span> Adversaries (${data.adversaries.length})</span>
+            <span class="intel-panel-title"><span style="color:#e879f9;">🎯</span> Adversaries (${data.adversaries.length})</span>
           </div>
           <div class="intel-panel-body" style="padding:0;">
             <table style="width:100%; font-size:12px; border-collapse:collapse;">
               <thead>
                 <tr style="border-bottom:1px solid var(--border);">
-                  <th style="padding:10px 12px; text-align:left; color:#94a3b8; font-weight:600;">Name</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Cluster</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Country</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Sponsor</th>
-                  <th style="padding:10px 8px; text-align:left; color:#94a3b8; font-weight:600;">Score</th>
+                  <th style="padding:10px 12px; text-align:left; color:#a39cb8; font-weight:600;">Name</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Cluster</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Country</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Sponsor</th>
+                  <th style="padding:10px 8px; text-align:left; color:#a39cb8; font-weight:600;">Score</th>
                 </tr>
               </thead>
               <tbody>
@@ -1881,9 +2009,9 @@ async function runESSearch(term, resultsDiv) {
                   <tr style="border-bottom:1px solid rgba(255,255,255,0.04); cursor:pointer;" onclick="window.openAdversaryDrawer && window.openAdversaryDrawer(${adv.adversary_id})">
                     <td style="padding:8px 12px; color:#fff; font-weight:600;">${adv.name}</td>
                     <td style="padding:8px;"><span class="card-badge badge-blue" style="font-size:10px;">${adv.cluster_name || "-"}</span></td>
-                    <td style="padding:8px; color:#94a3b8;">${adv.country || "-"}</td>
+                    <td style="padding:8px; color:#a39cb8;">${adv.country || "-"}</td>
                     <td style="padding:8px; color:#f59e0b;">${adv.state_sponsor || "-"}</td>
-                    <td style="padding:8px; color:#38bdf8;">${adv._score?.toFixed(1) || "-"}</td>
+                    <td style="padding:8px; color:#b99aff;">${adv._score?.toFixed(1) || "-"}</td>
                   </tr>
                 `).join("")}
               </tbody>
@@ -1898,8 +2026,8 @@ async function runESSearch(term, resultsDiv) {
     resultsDiv.innerHTML = `
       <div class="intel-panel" style="text-align:center; padding:30px;">
         <div style="color:var(--danger); font-size:14px; margin-bottom:8px;">⚠ Elasticsearch Unavailable</div>
-        <div style="font-size:12px; color:#94a3b8;">${err.message}</div>
-        <div style="font-size:11px; color:#64748b; margin-top:8px;">Make sure the Elasticsearch container is running and try again.</div>
+        <div style="font-size:12px; color:#a39cb8;">${err.message}</div>
+        <div style="font-size:11px; color:#6e6787; margin-top:8px;">Make sure the Elasticsearch container is running and try again.</div>
       </div>
     `;
   }
@@ -2079,7 +2207,8 @@ let intFilterState = {
   status: [],
   solutionCategory: [],
   licenseType: [],
-  viewMode: "grid"
+  viewMode: "grid",
+  scope: "enabled" 
 };
 
 function getConnectorIconSvg(iconName, name) {
@@ -2087,7 +2216,7 @@ function getConnectorIconSvg(iconName, name) {
     case "cloudflare":
       return `<svg viewBox="0 0 24 24" width="24" height="24" fill="#F38020"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>`;
     case "anyrun":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none"><polygon points="5 3 19 12 5 21 5 3" fill="#0EA5E9"/><polygon points="9 7 15 12 9 17 9 7" fill="#38BDF8"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none"><polygon points="5 3 19 12 5 21 5 3" fill="#9d6bff"/><polygon points="9 7 15 12 9 17 9 7" fill="#b99aff"/></svg>`;
     case "aws":
       return `<svg viewBox="0 0 24 24" width="24" height="24" fill="#FF9900"><path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg>`;
     case "abusech":
@@ -2095,17 +2224,17 @@ function getConnectorIconSvg(iconName, name) {
     case "abuseipdb":
       return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#EF4444" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>`;
     case "misp":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#A855F7" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#d946ef" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>`;
     case "otx":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#38BDF8" stroke-width="2"><path d="M2 12h5l2-7 4 14 3-7h6"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#b99aff" stroke-width="2"><path d="M2 12h5l2-7 4 14 3-7h6"/></svg>`;
     case "urlhaus":
       return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#10B981" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`;
     case "virustotal":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="#0EA5E9"><polygon points="3 4 12 12 3 20 3 4"/><polygon points="21 4 12 12 21 20 21 4"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="#9d6bff"><polygon points="3 4 12 12 3 20 3 4"/><polygon points="21 4 12 12 21 20 21 4"/></svg>`;
     case "intelx":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#C084FC" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#e879f9" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z"/></svg>`;
     case "pulsedive":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#06B6D4" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#2ee6b6" stroke-width="2"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>`;
     case "crowdstrike":
       return `<svg viewBox="0 0 24 24" width="24" height="24" fill="#EF4444"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/></svg>`;
     case "shodan":
@@ -2113,9 +2242,9 @@ function getConnectorIconSvg(iconName, name) {
     case "csv":
     case "xml":
     case "file":
-      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#38BDF8" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>`;
+      return `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#b99aff" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>`;
     default:
-      return `<div style="font-weight:700; color:#38BDF8; font-size:13px;">${(name || "CT").slice(0, 2).toUpperCase()}</div>`;
+      return `<div style="font-weight:700; color:#b99aff; font-size:13px;">${(name || "CT").slice(0, 2).toUpperCase()}</div>`;
   }
 }
 
@@ -2146,8 +2275,12 @@ async function renderIntegrations(container) {
     };
   });
 
+  const enabledItems = allItems.filter(item => item.isConnected);
+  const showCatalog = intFilterState.scope === "catalog";
+  const scopeItems = showCatalog ? allItems : enabledItems;
+
   // Filter items by search query and category
-  let filtered = allItems.filter(item => {
+  let filtered = scopeItems.filter(item => {
     if (intFilterState.category && intFilterState.category !== "all") {
       const cat = intFilterState.category.toLowerCase();
       if (cat === "custom" && !item.key.startsWith("custom_") && item.license_type !== "Custom") return false;
@@ -2183,8 +2316,12 @@ async function renderIntegrations(container) {
     <div class="integrations-wrapper">
       <!-- Category Filter Pills Bar -->
       <div class="int-category-pills">
+        <div class="timeframe-group int-scope-toggle">
+          <button class="timeframe-btn ${!showCatalog ? 'active' : ''}" onclick="window.setIntScope('enabled')">Enabled (${enabledItems.length})</button>
+          <button class="timeframe-btn ${showCatalog ? 'active' : ''}" onclick="window.setIntScope('catalog')">Catalog (${allItems.length})</button>
+        </div>
         <button class="int-cat-pill ${!intFilterState.category || intFilterState.category === 'all' ? 'active' : ''}" onclick="window.setIntCategoryFilter('all')">
-          All Connectors (${allItems.length})
+          ${showCatalog ? 'All Connectors' : 'All Enabled'} (${scopeItems.length})
         </button>
         <button class="int-cat-pill ${intFilterState.category === 'threat' ? 'active' : ''}" onclick="window.setIntCategoryFilter('threat')">
           🛡️ Threat Feeds
@@ -2204,7 +2341,7 @@ async function renderIntegrations(container) {
       <div class="integrations-top-controls">
         <div style="display:flex; align-items:center; gap:10px; flex:1; min-width:300px;">
           <div class="int-search-container" style="flex:1; max-width:320px;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#64748b" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#6e6787" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input type="text" id="int-search-input" placeholder="Search feeds & connectors..." value="${intFilterState.search}">
           </div>
 
@@ -2229,7 +2366,7 @@ async function renderIntegrations(container) {
           </button>
 
           <!-- Custom Connector Button -->
-          <button class="btn-secondary" style="border:1px solid rgba(56,189,248,0.4); color:#38bdf8; display:inline-flex; align-items:center; gap:6px; font-weight:600; padding:7px 14px; font-size:12px; border-radius:6px; cursor:pointer;" onclick="window.openCustomConnectorModal()">
+          <button class="btn-secondary" style="border:1px solid rgba(185,154,255,0.4); color:#b99aff; display:inline-flex; align-items:center; gap:6px; font-weight:600; padding:7px 14px; font-size:12px; border-radius:6px; cursor:pointer;" onclick="window.openCustomConnectorModal()">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             <span>Custom Connector</span>
           </button>
@@ -2237,7 +2374,7 @@ async function renderIntegrations(container) {
           <div class="int-pagination-controls" style="margin-left:4px;">
             <div class="int-page-badge">
               <button class="int-page-btn" id="int-prev-btn">◀</button>
-              <span>1 - ${filtered.length} / ${allItems.length}</span>
+              <span>1 - ${filtered.length} / ${scopeItems.length}</span>
               <button class="int-page-btn" id="int-next-btn">▶</button>
               <button class="int-page-btn" title="Refresh Connectors" onclick="window.refreshIntegrations()">⇄</button>
             </div>
@@ -2261,10 +2398,10 @@ async function renderIntegrations(container) {
       <div class="integrations-main-split" style="width:100%;">
         ${intFilterState.viewMode === 'list' ? `
           <main class="integrations-list-container" id="int-cards-grid" style="width:100%;">
-            <div style="background:#0a111f; border:1px solid #152238; border-radius:6px; overflow:hidden;">
+            <div style="background:#0d0a14; border:1px solid #1d1530; border-radius:6px; overflow:hidden;">
               <table style="width:100%; border-collapse:collapse; font-size:12px; text-align:left;">
                 <thead>
-                  <tr style="background:#070c14; border-bottom:1px solid #1a2538; color:#94a3b8; font-size:11px; text-transform:uppercase;">
+                  <tr style="background:#0b0812; border-bottom:1px solid #261d38; color:#a39cb8; font-size:11px; text-transform:uppercase;">
                     <th style="padding:10px 14px;">Connector / Feed</th>
                     <th style="padding:10px 14px;">Protocol</th>
                     <th style="padding:10px 14px;">Use Case</th>
@@ -2275,7 +2412,7 @@ async function renderIntegrations(container) {
                 </thead>
                 <tbody>
                   ${filtered.length > 0 ? filtered.map(item => `
-                    <tr style="border-bottom:1px solid #152238; cursor:pointer;" onclick="window.openConnectorModal('${item.key}')" onmouseover="this.style.background='#0d1726'" onmouseout="this.style.background='transparent'">
+                    <tr style="border-bottom:1px solid #1d1530; cursor:pointer;" onclick="window.openConnectorModal('${item.key}')" onmouseover="this.style.background='#120e1b'" onmouseout="this.style.background='transparent'">
                       <td style="padding:10px 14px; display:flex; align-items:center; gap:10px;">
                         <div style="width:24px; height:24px; display:flex; align-items:center; justify-content:center;">
                           ${getConnectorIconSvg(item.icon, item.display_name)}
@@ -2283,18 +2420,18 @@ async function renderIntegrations(container) {
                         <span style="font-weight:600; color:#fff;">${item.display_name}</span>
                       </td>
                       <td style="padding:10px 14px;"><span class="protocol-chip">${(item.integration_type || "REST").toUpperCase()}</span></td>
-                      <td style="padding:10px 14px; color:#cbd5e1;">${item.use_case || "General"}</td>
-                      <td style="padding:10px 14px; color:#94a3b8;">${item.author || "DarkIntel SecOps"}</td>
+                      <td style="padding:10px 14px; color:#d6d0e6;">${item.use_case || "General"}</td>
+                      <td style="padding:10px 14px; color:#a39cb8;">${item.author || "DarkIntel SecOps"}</td>
                       <td style="padding:10px 14px;">
                         <span class="status-indicator-dot ${item.computedStatus.toLowerCase()}"></span>
-                        <span style="margin-left:4px; font-size:11px; color:#cbd5e1;">${item.computedStatus}</span>
+                        <span style="margin-left:4px; font-size:11px; color:#d6d0e6;">${item.computedStatus}</span>
                       </td>
                       <td style="padding:10px 14px; text-align:right;">
                         <button class="btn-secondary" style="font-size:11px; padding:3px 10px;" onclick="event.stopPropagation(); window.openConnectorModal('${item.key}')">Configure</button>
                       </td>
                     </tr>
                   `).join("") : `
-                    <tr><td colspan="6" style="padding:32px; text-align:center; color:#64748b;">No connectors matched your search.</td></tr>
+                    <tr><td colspan="6" style="padding:32px; text-align:center; color:#6e6787;">${intEmptyMessage(showCatalog, enabledItems.length)}</td></tr>
                   `}
                 </tbody>
               </table>
@@ -2345,8 +2482,8 @@ async function renderIntegrations(container) {
                 </div>
               `;
             }).join("") : `
-              <div style="grid-column: 1 / -1; padding: 48px; text-align: center; color: #64748b; background: #0a111f; border: 1px solid #152238; border-radius: 6px;">
-                No connectors or integrations matched your selected filters.
+              <div style="grid-column: 1 / -1; padding: 48px; text-align: center; color: #6e6787; background: #0d0a14; border: 1px solid #1d1530; border-radius: 6px;">
+                ${intEmptyMessage(showCatalog, enabledItems.length)}
               </div>
             `}
           </main>
@@ -2382,6 +2519,20 @@ async function renderIntegrations(container) {
 }
 
 // ── Integrations Controls & View Toggles ─────────────────────
+function intEmptyMessage(showCatalog, enabledCount) {
+  if (showCatalog) return "No connectors or integrations matched your selected filters.";
+  if (enabledCount === 0) {
+    return `No connectors are enabled yet.
+      <div style="margin-top:12px;"><button class="topbar-action-pill" style="display:inline-flex;" onclick="window.setIntScope('catalog')">Browse catalog to enable one</button></div>`;
+  }
+  return "No enabled connectors matched your selected filters.";
+}
+
+window.setIntScope = (scope) => {
+  intFilterState.scope = scope;
+  renderIntegrations(document.getElementById("main-content"));
+};
+
 window.setIntViewMode = (mode) => {
   intFilterState.viewMode = mode;
   renderIntegrations(document.getElementById("main-content"));
@@ -2415,7 +2566,8 @@ window.resetIntFilters = () => {
     status: [],
     solutionCategory: [],
     licenseType: [],
-    viewMode: "grid"
+    viewMode: "grid",
+    scope: "enabled"
   };
   renderIntegrations(document.getElementById("main-content"));
 };
@@ -2438,27 +2590,27 @@ window.exportIntegrationsJson = async () => {
 window.openCustomConnectorModal = () => {
   window.openModal(
     `<div style="display:flex; align-items:center; gap:10px;">
-       <div style="width:28px; height:28px; border-radius:4px; background:#111d30; display:flex; align-items:center; justify-content:center; color:#38bdf8;">
+       <div style="width:28px; height:28px; border-radius:4px; background:#1a1426; display:flex; align-items:center; justify-content:center; color:#b99aff;">
          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
        </div>
        <span>Create Custom Connector</span>
      </div>`,
     `
-      <div style="margin-bottom:14px; font-size:12px; color:#94a3b8; line-height:1.5;">
+      <div style="margin-bottom:14px; font-size:12px; color:#a39cb8; line-height:1.5;">
         Register a new custom threat intelligence connector or private observable feed. The connector will be dynamically added to your catalog and activated.
       </div>
 
       <form id="custom-connector-form" style="display:flex; flex-direction:column; gap:12px;" onsubmit="event.preventDefault(); window.createCustomConnector();">
         <div class="form-group" style="margin-bottom:0;">
-          <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">Connector Name *</label>
+          <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">Connector Name *</label>
           <input type="text" id="cust-conn-name" placeholder="e.g. Internal MISP Feed, ThreatGrid Sandbox, Custom C2 Feed" required
-            style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+            style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
         </div>
 
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
           <div class="form-group" style="margin-bottom:0;">
-            <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">Integration Type</label>
-            <select id="cust-conn-type" style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+            <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">Integration Type</label>
+            <select id="cust-conn-type" style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
               <option value="Connectors">Automated Feed Connector</option>
               <option value="REST API Feed">REST API Feed</option>
               <option value="RSS Feeds">RSS Feeds</option>
@@ -2468,8 +2620,8 @@ window.openCustomConnectorModal = () => {
           </div>
 
           <div class="form-group" style="margin-bottom:0;">
-            <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">Feed Category</label>
-            <select id="cust-conn-cat" style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+            <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">Feed Category</label>
+            <select id="cust-conn-cat" style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
               <option value="feed">Threat Intel Feed</option>
               <option value="enrichment">Enrichment Service</option>
               <option value="scanner">Vulnerability / Scanner</option>
@@ -2479,8 +2631,8 @@ window.openCustomConnectorModal = () => {
         </div>
 
         <div class="form-group" style="margin-bottom:0;">
-          <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">Use Case</label>
-          <select id="cust-conn-usecase" style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+          <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">Use Case</label>
+          <select id="cust-conn-usecase" style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
             <option value="Infrastructure & Attack Surface Management">Infrastructure & Attack Surface Management</option>
             <option value="Detection & Response Enrichment">Detection & Response Enrichment</option>
             <option value="Vulnerability & Exposure Management">Vulnerability & Exposure Management</option>
@@ -2489,26 +2641,26 @@ window.openCustomConnectorModal = () => {
         </div>
 
         <div class="form-group" style="margin-bottom:0;">
-          <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">Description</label>
+          <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">Description</label>
           <input type="text" id="cust-conn-desc" placeholder="Brief description of this connector..."
-            style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+            style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
         </div>
 
         <div class="form-group" style="margin-bottom:0;">
-          <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">API URL / Feed Endpoint</label>
+          <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">API URL / Feed Endpoint</label>
           <input type="url" id="cust-conn-url" placeholder="https://intel.corp.internal/api/v1/iocs"
-            style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+            style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
         </div>
 
         <div class="form-group" style="margin-bottom:0;">
-          <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">API Key / Secret Token</label>
+          <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">API Key / Secret Token</label>
           <input type="password" id="cust-conn-key" placeholder="Optional Auth Token / Secret"
-            style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+            style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
         </div>
 
         <div style="display:flex; align-items:center; gap:8px; margin-top:4px;">
-          <input type="checkbox" id="cust-conn-ssl" checked style="accent-color:#0ea5e9;">
-          <label for="cust-conn-ssl" style="font-size:11px; color:#94a3b8; cursor:pointer;">Verify SSL Certificate</label>
+          <input type="checkbox" id="cust-conn-ssl" checked style="accent-color:#9d6bff;">
+          <label for="cust-conn-ssl" style="font-size:11px; color:#a39cb8; cursor:pointer;">Verify SSL Certificate</label>
         </div>
       </form>
     `,
@@ -2569,41 +2721,41 @@ window.openIngestIOCsModal = () => {
   currentIngestFile = null;
   window.openModal(
     `<div style="display:flex; align-items:center; gap:10px;">
-       <div style="width:28px; height:28px; border-radius:4px; background:rgba(14,165,233,0.15); display:flex; align-items:center; justify-content:center; color:#38bdf8;">
+       <div style="width:28px; height:28px; border-radius:4px; background:rgba(157,107,255,0.15); display:flex; align-items:center; justify-content:center; color:#b99aff;">
          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
        </div>
        <span>Ingest Indicators of Compromise (IOCs)</span>
      </div>`,
     `
-      <div style="margin-bottom:12px; font-size:12px; color:#94a3b8; line-height:1.5;">
+      <div style="margin-bottom:12px; font-size:12px; color:#a39cb8; line-height:1.5;">
         Ingest threat observables directly into the DarkIntel database. Accepts <strong>CSV</strong> and <strong>XML</strong> files (OpenIOC, STIX XML, RSS, or tabular). Ingested IOCs instantly update the dashboard telemetry.
       </div>
 
       <!-- Tabs -->
-      <div class="modal-tabs" style="display:flex; gap:8px; border-bottom:1px solid #1a2538; padding-bottom:10px; margin-bottom:14px;">
+      <div class="modal-tabs" style="display:flex; gap:8px; border-bottom:1px solid #261d38; padding-bottom:10px; margin-bottom:14px;">
         <button type="button" class="modal-tab-btn active" id="tab-btn-file" onclick="window.switchIngestTab('file')">📁 Upload File (.csv, .xml)</button>
         <button type="button" class="modal-tab-btn" id="tab-btn-raw" onclick="window.switchIngestTab('raw')">📝 Paste Raw Content</button>
       </div>
 
       <!-- File Pane -->
       <div id="ingest-pane-file">
-        <div class="file-dropzone" id="ioc-dropzone" style="border:2px dashed #1a2538; border-radius:8px; padding:28px 16px; text-align:center; background:#070c14; cursor:pointer; transition:all 0.2s;"
+        <div class="file-dropzone" id="ioc-dropzone" style="border:2px dashed #261d38; border-radius:8px; padding:28px 16px; text-align:center; background:#0b0812; cursor:pointer; transition:all 0.2s;"
              onclick="document.getElementById('ioc-file-input').click()"
-             ondragover="event.preventDefault(); this.style.borderColor='#0ea5e9'; this.style.background='rgba(14,165,233,0.06)';"
-             ondragleave="this.style.borderColor='#1a2538'; this.style.background='#070c14';"
-             ondrop="event.preventDefault(); this.style.borderColor='#1a2538'; this.style.background='#070c14'; window.handleIOCFileSelected(event.dataTransfer.files);">
+             ondragover="event.preventDefault(); this.style.borderColor='#9d6bff'; this.style.background='rgba(157,107,255,0.06)';"
+             ondragleave="this.style.borderColor='#261d38'; this.style.background='#0b0812';"
+             ondrop="event.preventDefault(); this.style.borderColor='#261d38'; this.style.background='#0b0812'; window.handleIOCFileSelected(event.dataTransfer.files);">
           <input type="file" id="ioc-file-input" accept=".csv,.xml,text/csv,text/xml,application/xml" style="display:none;" onchange="window.handleIOCFileSelected(this.files)">
           <div style="font-size:32px; margin-bottom:8px;">📄</div>
-          <div style="font-size:13px; font-weight:600; color:#e2e8f0; margin-bottom:4px;">Drag & drop your CSV or XML file here, or click to browse</div>
-          <div style="font-size:11px; color:#64748b;">Supports .csv, .xml (OpenIOC, STIX, or observable feeds)</div>
+          <div style="font-size:13px; font-weight:600; color:#e6e1f0; margin-bottom:4px;">Drag & drop your CSV or XML file here, or click to browse</div>
+          <div style="font-size:11px; color:#6e6787;">Supports .csv, .xml (OpenIOC, STIX, or observable feeds)</div>
         </div>
 
-        <div id="ioc-selected-file-preview" style="display:none; margin-top:10px; background:#0a111f; border:1px solid #152238; border-radius:6px; padding:10px 14px; align-items:center; justify-content:space-between;">
+        <div id="ioc-selected-file-preview" style="display:none; margin-top:10px; background:#0d0a14; border:1px solid #1d1530; border-radius:6px; padding:10px 14px; align-items:center; justify-content:space-between;">
           <div style="display:flex; align-items:center; gap:10px;">
             <span style="font-size:20px;" id="ioc-file-icon">📊</span>
             <div>
-              <div id="ioc-file-name" style="font-size:12px; font-weight:600; color:#38bdf8;">sample.csv</div>
-              <div id="ioc-file-size" style="font-size:10px; color:#64748b;">0 KB</div>
+              <div id="ioc-file-name" style="font-size:12px; font-weight:600; color:#b99aff;">sample.csv</div>
+              <div id="ioc-file-size" style="font-size:10px; color:#6e6787;">0 KB</div>
             </div>
           </div>
           <button type="button" class="btn-secondary" style="font-size:11px; padding:4px 10px;" onclick="window.clearSelectedIOCFile()">Remove</button>
@@ -2613,24 +2765,24 @@ window.openIngestIOCsModal = () => {
       <!-- Raw Paste Pane -->
       <div id="ingest-pane-raw" style="display:none;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-          <label style="font-size:11px; font-weight:600; color:#cbd5e1;">Content Format</label>
-          <select id="ioc-raw-format" style="padding:4px 8px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:4px; font-size:11px;">
+          <label style="font-size:11px; font-weight:600; color:#d6d0e6;">Content Format</label>
+          <select id="ioc-raw-format" style="padding:4px 8px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:4px; font-size:11px;">
             <option value="auto">Auto-detect (CSV / XML)</option>
             <option value="csv">CSV (.csv)</option>
             <option value="xml">XML (.xml)</option>
           </select>
         </div>
-        <textarea id="ioc-raw-content" rows="8" placeholder="Paste CSV (e.g. type,value,threat,malware,severity) or XML (e.g. &lt;indicator type=&quot;url&quot; value=&quot;...&quot;/&gt;) content here..." style="width:100%; padding:10px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-family:var(--font-mono); font-size:11px; resize:vertical;"></textarea>
+        <textarea id="ioc-raw-content" rows="8" placeholder="Paste CSV (e.g. type,value,threat,malware,severity) or XML (e.g. &lt;indicator type=&quot;url&quot; value=&quot;...&quot;/&gt;) content here..." style="width:100%; padding:10px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-family:var(--font-mono); font-size:11px; resize:vertical;"></textarea>
       </div>
 
       <!-- Format Guidelines / Samples -->
-      <details style="margin-top:12px; background:#070c14; border:1px solid #152238; border-radius:6px; padding:8px 12px; font-size:11px; color:#94a3b8;">
-        <summary style="cursor:pointer; color:#38bdf8; font-weight:600;">Format Guidelines & Samples</summary>
+      <details style="margin-top:12px; background:#0b0812; border:1px solid #1d1530; border-radius:6px; padding:8px 12px; font-size:11px; color:#a39cb8;">
+        <summary style="cursor:pointer; color:#b99aff; font-weight:600;">Format Guidelines & Samples</summary>
         <div style="margin-top:8px; line-height:1.6;">
-          <div><strong style="color:#e2e8f0;">CSV Headers:</strong> <code>type,value,threat,malware,severity</code> or raw values list.</div>
-          <div style="color:#64748b; font-family:var(--font-mono); font-size:10px; margin-top:2px;">ip,185.220.101.5,Botnet C2,Emotet,critical<br>url,http://malicious-login.ru/update.exe,Phishing,RedLine,high<br>hash,44d88612fea8a8f36de82e1278abb02f,Ransomware,LockBit,critical</div>
-          <div style="margin-top:8px;"><strong style="color:#e2e8f0;">XML Tags:</strong> <code>&lt;ioc&gt;</code>, <code>&lt;indicator type="..." value="..."&gt;</code>, OpenIOC <code>&lt;IndicatorItem&gt;</code>, or STIX XML.</div>
-          <div style="color:#64748b; font-family:var(--font-mono); font-size:10px; margin-top:2px;">&lt;indicators&gt;&lt;indicator type="domain" value="phish-bank.com" threat="Fraud" severity="medium"/&gt;&lt;/indicators&gt;</div>
+          <div><strong style="color:#e6e1f0;">CSV Headers:</strong> <code>type,value,threat,malware,severity</code> or raw values list.</div>
+          <div style="color:#6e6787; font-family:var(--font-mono); font-size:10px; margin-top:2px;">ip,185.220.101.5,Botnet C2,Emotet,critical<br>url,http://malicious-login.ru/update.exe,Phishing,RedLine,high<br>hash,44d88612fea8a8f36de82e1278abb02f,Ransomware,LockBit,critical</div>
+          <div style="margin-top:8px;"><strong style="color:#e6e1f0;">XML Tags:</strong> <code>&lt;ioc&gt;</code>, <code>&lt;indicator type="..." value="..."&gt;</code>, OpenIOC <code>&lt;IndicatorItem&gt;</code>, or STIX XML.</div>
+          <div style="color:#6e6787; font-family:var(--font-mono); font-size:10px; margin-top:2px;">&lt;indicators&gt;&lt;indicator type="domain" value="phish-bank.com" threat="Fraud" severity="medium"/&gt;&lt;/indicators&gt;</div>
         </div>
       </details>
 
@@ -2740,7 +2892,7 @@ window.submitIOCIngestion = async () => {
   if (statusDiv) {
     statusDiv.style.display = "block";
     statusDiv.innerHTML = `
-      <div style="background:#0a111f; border:1px solid #1a2538; border-radius:6px; padding:12px; font-size:12px; color:#38bdf8; display:flex; align-items:center; gap:8px;">
+      <div style="background:#0d0a14; border:1px solid #261d38; border-radius:6px; padding:12px; font-size:12px; color:#b99aff; display:flex; align-items:center; gap:8px;">
         <span class="status-indicator-dot active" style="animation:pulse 1s infinite;"></span>
         Parsing and ingesting ${filename}...
       </div>
@@ -2760,7 +2912,7 @@ window.submitIOCIngestion = async () => {
 
     if (statusDiv) {
       const typeBreakdown = Object.entries(result.by_type || {})
-        .map(([t, c]) => `<span style="background:rgba(14,165,233,0.15); color:#38bdf8; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:600;">${t.toUpperCase()}: ${c}</span>`)
+        .map(([t, c]) => `<span style="background:rgba(157,107,255,0.15); color:#b99aff; padding:2px 8px; border-radius:4px; font-size:11px; font-weight:600;">${t.toUpperCase()}: ${c}</span>`)
         .join(" ");
 
       statusDiv.innerHTML = `
@@ -2768,11 +2920,11 @@ window.submitIOCIngestion = async () => {
           <div style="font-weight:700; margin-bottom:6px; display:flex; align-items:center; gap:6px;">
             <span>✓</span> ${result.message || 'IOC ingestion completed!'}
           </div>
-          <div style="color:#94a3b8; font-size:11px; margin-bottom:8px;">
+          <div style="color:#a39cb8; font-size:11px; margin-bottom:8px;">
             Parsed <strong>${result.total_records_processed}</strong> records &bull; Ingested <strong>${result.ingested_count}</strong> new observables into database.
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:6px;">
-            ${typeBreakdown || '<span style="color:#64748b;">No new types</span>'}
+            ${typeBreakdown || '<span style="color:#6e6787;">No new types</span>'}
           </div>
         </div>
       `;
@@ -2820,7 +2972,7 @@ window.openConnectorModal = async (sourceKey) => {
 
   window.openModal(
     `<div style="display:flex; align-items:center; gap:10px;">
-       <div style="width:28px; height:28px; border-radius:4px; background:#111d30; display:flex; align-items:center; justify-content:center;">
+       <div style="width:28px; height:28px; border-radius:4px; background:#1a1426; display:flex; align-items:center; justify-content:center;">
          ${getConnectorIconSvg(meta.icon, meta.display_name)}
        </div>
        <span>${meta.display_name}</span>
@@ -2833,46 +2985,46 @@ window.openConnectorModal = async (sourceKey) => {
           <span class="card-badge badge-purple">${meta.solution_category || "Threat Intelligence"}</span>
           <span class="card-badge badge-green">${isConnected ? 'Connected' : 'Available'}</span>
         </div>
-        <p style="font-size:12px; color:#cbd5e1; line-height:1.5;">${meta.description}</p>
+        <p style="font-size:12px; color:#d6d0e6; line-height:1.5;">${meta.description}</p>
       </div>
 
-      <div style="border-top:1px solid #1a2538; padding-top:14px; margin-bottom:14px;">
+      <div style="border-top:1px solid #261d38; padding-top:14px; margin-bottom:14px;">
         <div style="font-size:12px; font-weight:700; color:#fff; margin-bottom:12px;">Connector Configuration</div>
 
         <form id="connector-config-form" style="display:flex; flex-direction:column; gap:12px;">
           <div class="form-group" style="margin-bottom:0;">
-            <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">Connector Name</label>
+            <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">Connector Name</label>
             <input type="text" id="conn-name" value="${existing ? existing.name : meta.display_name}" required
-              style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+              style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
           </div>
 
           ${meta.requires_url !== false ? `
             <div class="form-group" style="margin-bottom:0;">
-              <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">API URL / Endpoint</label>
+              <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">API URL / Endpoint</label>
               <input type="url" id="conn-url" value="${existing && existing.api_url ? existing.api_url : ''}" placeholder="https://api.provider.com/v1"
-                style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+                style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
             </div>
           ` : ''}
 
           ${meta.requires_key !== false ? `
             <div class="form-group" style="margin-bottom:0;">
-              <label style="display:block; font-size:11px; font-weight:600; color:#cbd5e1; margin-bottom:4px;">API Key / Auth Token</label>
+              <label style="display:block; font-size:11px; font-weight:600; color:#d6d0e6; margin-bottom:4px;">API Key / Auth Token</label>
               <input type="password" id="conn-key" placeholder="${isConnected ? '••••••••••••••••' : 'Enter API Key'}"
-                style="width:100%; padding:9px 12px; background:#070c14; border:1px solid #1a2538; color:#fff; border-radius:6px; font-size:12px;">
+                style="width:100%; padding:9px 12px; background:#0b0812; border:1px solid #261d38; color:#fff; border-radius:6px; font-size:12px;">
             </div>
           ` : ''}
 
           <div style="display:flex; align-items:center; gap:8px; margin-top:4px;">
-            <input type="checkbox" id="conn-ssl" ${existing && !existing.verify_ssl ? '' : 'checked'} style="accent-color:#0ea5e9;">
-            <label for="conn-ssl" style="font-size:11px; color:#94a3b8; cursor:pointer;">Verify SSL Certificate</label>
+            <input type="checkbox" id="conn-ssl" ${existing && !existing.verify_ssl ? '' : 'checked'} style="accent-color:#9d6bff;">
+            <label for="conn-ssl" style="font-size:11px; color:#a39cb8; cursor:pointer;">Verify SSL Certificate</label>
           </div>
         </form>
       </div>
 
-      <div style="background:#070c14; border:1px solid #152238; border-radius:6px; padding:10px 12px; font-size:11px; color:#64748b;">
-        <div>Author: <span style="color:#94a3b8;">${meta.author || "SecOps Community"}</span></div>
-        <div>Deployment: <span style="color:#94a3b8;">${meta.deployment_type || "Container"}</span></div>
-        <div>License: <span style="color:#94a3b8;">${meta.license_type || "Open Source"}</span></div>
+      <div style="background:#0b0812; border:1px solid #1d1530; border-radius:6px; padding:10px 12px; font-size:11px; color:#6e6787;">
+        <div>Author: <span style="color:#a39cb8;">${meta.author || "SecOps Community"}</span></div>
+        <div>Deployment: <span style="color:#a39cb8;">${meta.deployment_type || "Container"}</span></div>
+        <div>License: <span style="color:#a39cb8;">${meta.license_type || "Open Source"}</span></div>
       </div>
     `,
     `
@@ -2950,6 +3102,223 @@ window.syncOneConnector = async (id) => {
   }
 };
 
+// ── User Management (Administrators only) ───────────────────
+function isAdmin() {
+  return currentUser?.role === "admin";
+}
+
+function renderAccessDenied(container, what) {
+  container.innerHTML = `
+    <div class="access-denied">
+      <div class="ad-code">403 · FORBIDDEN</div>
+      <h2>Administrator access required</h2>
+      <p>Your role (${escHtml(ROLE_LABEL[currentUser?.role] || "Analyst")}) cannot ${what}.</p>
+    </div>`;
+}
+
+// Permissions are enforced server-side: /api/users requires the admin role
+// (backend/app/routers/users.py). This page only hides UI from analysts.
+const usersState = { list: [], q: "", role: "all" };
+
+async function renderUsers(container) {
+  if (!isAdmin()) return renderAccessDenied(container, "manage user accounts");
+  usersState.list = await apiFetch("/api/users");
+  container.innerHTML = `
+    <div class="users-layout">
+      <div>
+        <div class="stats-grid" id="users-stats"></div>
+        <div class="users-toolbar">
+          <div class="int-search-container">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input type="text" id="users-search" placeholder="Filter by name or email..." value="${escHtml(usersState.q)}">
+          </div>
+          <div class="timeframe-group" id="users-role-filter">
+            ${["all", "admin", "analyst"].map((r) => `<button class="timeframe-btn ${usersState.role === r ? "active" : ""}" data-role="${r}">${r === "all" ? "All" : ROLE_LABEL[r]}</button>`).join("")}
+          </div>
+          <button class="topbar-action-pill" style="margin-left:auto;" onclick="window.openUserModal()">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>Add user</span>
+          </button>
+        </div>
+        <div class="table-container" id="users-table"></div>
+      </div>
+    </div>`;
+
+  document.getElementById("users-search").addEventListener("input", (e) => {
+    usersState.q = e.target.value;
+    renderUsersTable();
+  });
+  document.querySelectorAll("#users-role-filter .timeframe-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      usersState.role = b.dataset.role;
+      document.querySelectorAll("#users-role-filter .timeframe-btn").forEach((x) => x.classList.toggle("active", x === b));
+      renderUsersTable();
+    })
+  );
+  renderUsersTable();
+}
+
+function renderUsersTable() {
+  const list = usersState.list;
+  const admins = list.filter((u) => u.role === "admin").length;
+  document.getElementById("users-stats").innerHTML = `
+    <div class="stat-card"><div class="stat-label">Total accounts</div><div class="stat-value">${list.length}</div></div>
+    <div class="stat-card"><div class="stat-label">Administrators</div><div class="stat-value accent">${admins}</div></div>
+    <div class="stat-card"><div class="stat-label">Analysts</div><div class="stat-value">${list.length - admins}</div></div>
+    <div class="stat-card"><div class="stat-label">Disabled</div><div class="stat-value warn">${list.filter((u) => !u.is_active).length}</div></div>`;
+
+  const q = usersState.q.trim().toLowerCase();
+  const rows = list.filter((u) =>
+    (usersState.role === "all" || u.role === usersState.role) &&
+    (!q || u.email.toLowerCase().includes(q) || (u.full_name || "").toLowerCase().includes(q))
+  );
+
+  document.getElementById("users-table").innerHTML = `
+    <table>
+      <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Created</th><th style="text-align:right;">Actions</th></tr></thead>
+      <tbody>
+        ${rows.length ? rows.map((u) => {
+          const self = currentUser && u.id === currentUser.id;
+          return `
+          <tr class="${u.is_active ? "" : "row-disabled"}">
+            <td>
+              <div class="user-cell">
+                <span class="user-chip ${u.role}">${escHtml((u.full_name || u.email)[0].toUpperCase())}</span>
+                <div>
+                  <div class="user-cell-name">${escHtml(u.full_name || u.email.split("@")[0])}${self ? ` <span class="you-tag">YOU</span>` : ""}</div>
+                  <div class="user-cell-email">${escHtml(u.email)}</div>
+                </div>
+              </div>
+            </td>
+            <td><span class="role-badge ${u.role}">${ROLE_LABEL[u.role] || escHtml(u.role)}</span></td>
+            <td><span class="status-indicator-dot ${u.is_active ? "active" : "error"}"></span>${u.is_active ? "Active" : "Disabled"}</td>
+            <td class="mono mute" style="font-size:11.5px;">${escHtml(String(u.created_at).slice(0, 10))}</td>
+            <td>
+              <div class="row-actions">
+                <button class="row-btn" onclick="window.openUserModal(${u.id})">Edit</button>
+                <button class="row-btn" ${self ? "disabled title='You cannot disable your own account'" : ""} onclick="window.toggleUserActive(${u.id})">${u.is_active ? "Disable" : "Enable"}</button>
+                <button class="row-btn danger" ${self ? "disabled title='You cannot delete your own account'" : ""} onclick="window.confirmDeleteUser(${u.id})">Delete</button>
+              </div>
+            </td>
+          </tr>`;
+        }).join("") : `<tr><td colspan="5" class="mute" style="text-align:center; padding:28px;">No users match this filter.</td></tr>`}
+      </tbody>
+    </table>`;
+}
+
+window.openUserModal = (id) => {
+  const u = id ? usersState.list.find((x) => x.id === id) : null;
+  const self = u && currentUser && u.id === currentUser.id;
+  window.openModal(
+    u ? `Edit user · ${escHtml(u.email)}` : "Add user",
+    `
+    <form id="user-form" autocomplete="off">
+      <div id="user-form-error" class="auth-error hidden"></div>
+      <div class="form-group"><label>Full name</label><input type="text" id="uf-name" maxlength="128" value="${escHtml(u?.full_name || "")}" placeholder="Jane Doe"></div>
+      <div class="form-group"><label>Work email</label><input type="email" id="uf-email" ${u ? "disabled" : "required"} value="${escHtml(u?.email || "")}" placeholder="jane@company.com"></div>
+      <div class="form-group">
+        <label>Role</label>
+        <div class="role-picker">
+          ${["analyst", "admin"].map((r) => `
+            <label class="role-option ${self && r !== "admin" ? "locked" : ""}">
+              <input type="radio" name="uf-role" value="${r}" ${(u?.role || "analyst") === r ? "checked" : ""} ${self && r !== "admin" ? "disabled" : ""}>
+              <span class="ro-title">${ROLE_LABEL[r]}</span>
+              <span class="ro-desc">${r === "admin" ? "Full access, including creating, editing and deleting users." : "Threat-intel work: dashboards, indicators, search, own connectors."}</span>
+            </label>`).join("")}
+        </div>
+      </div>
+      <div class="form-group">
+        <label>${u ? "Reset password (leave blank to keep)" : "Temporary password"}</label>
+        <input type="password" id="uf-password" minlength="8" ${u ? "" : "required"} placeholder="Min 8 characters" autocomplete="new-password">
+      </div>
+    </form>`,
+    `<button class="btn-secondary" onclick="window.closeModal()">Cancel</button>
+     <button class="btn-primary" id="uf-submit" onclick="window.submitUserForm(${u ? u.id : "null"})">${u ? "Save changes" : "Create user"}</button>`
+  );
+  document.getElementById("user-form").addEventListener("submit", (e) => { e.preventDefault(); window.submitUserForm(u ? u.id : null); });
+  document.getElementById(u ? "uf-name" : "uf-email").focus();
+};
+
+window.submitUserForm = async (id) => {
+  const err = document.getElementById("user-form-error");
+  const btn = document.getElementById("uf-submit");
+  const name = document.getElementById("uf-name").value.trim();
+  const password = document.getElementById("uf-password").value;
+  const role = document.querySelector('input[name="uf-role"]:checked')?.value;
+  err.classList.add("hidden");
+  if (password && password.length < 8) {
+    err.textContent = "Password must be at least 8 characters.";
+    err.classList.remove("hidden");
+    return;
+  }
+  const body = id
+    ? { full_name: name, role, ...(password ? { password } : {}) }
+    : { email: document.getElementById("uf-email").value.trim(), full_name: name || null, role, password };
+  btn.disabled = true;
+  try {
+    await apiFetch(id ? `/api/users/${id}` : "/api/users", {
+      method: id ? "PATCH" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    window.closeModal();
+    await reloadUsers();
+  } catch (ex) {
+    err.textContent = formatApiError(ex.message);
+    err.classList.remove("hidden");
+    btn.disabled = false;
+  }
+};
+
+window.toggleUserActive = async (id) => {
+  const u = usersState.list.find((x) => x.id === id);
+  if (!u) return;
+  try {
+    await apiFetch(`/api/users/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_active: !u.is_active }),
+    });
+    await reloadUsers();
+  } catch (ex) { alert(formatApiError(ex.message)); }
+};
+
+window.confirmDeleteUser = (id) => {
+  const u = usersState.list.find((x) => x.id === id);
+  if (!u) return;
+  window.openModal(
+    "Delete user",
+    `<p style="color:var(--fg-dim); margin-bottom:12px;">This permanently removes <b style="color:#fff;">${escHtml(u.email)}</b> along with their connectors and search history. This cannot be undone.</p>
+     <p style="color:var(--fg-mute); font-size:12px;">To keep their data but block access, use <b>Disable</b> instead.</p>
+     <div id="user-del-error" class="auth-error hidden" style="margin-top:12px;"></div>`,
+    `<button class="btn-secondary" onclick="window.closeModal()">Cancel</button>
+     <button class="btn-primary btn-danger" onclick="window.deleteUser(${u.id})">Delete user</button>`
+  );
+};
+
+window.deleteUser = async (id) => {
+  try {
+    await apiFetch(`/api/users/${id}`, { method: "DELETE" });
+    window.closeModal();
+    await reloadUsers();
+  } catch (ex) {
+    const err = document.getElementById("user-del-error");
+    err.textContent = formatApiError(ex.message);
+    err.classList.remove("hidden");
+  }
+};
+
+async function reloadUsers() {
+  usersState.list = await apiFetch("/api/users");
+  renderUsersTable();
+}
+
+// FastAPI validation errors arrive as an array; make them readable.
+function formatApiError(msg) {
+  if (msg === "[object Object]") return "The server rejected this request. Check the fields and try again.";
+  return msg.charAt(0).toUpperCase() + msg.slice(1);
+}
+
 // Aliases for backwards compatibility
 async function renderSettings(container) {
   return renderIntegrations(container);
@@ -2970,18 +3339,21 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
       document.getElementById("login-password").value
     );
     auth.set(res.access_token);
+    document.getElementById("login-password").value = "";
     await bootApp();
   } catch (ex) {
     err.textContent = ex.message;
     err.classList.remove("hidden");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Sign in";
+    btn.textContent = "Access Console";
   }
 });
 
 document.getElementById("register-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const err = document.getElementById("register-error");
+  err.classList.add("hidden");
   try {
     const res = await registerUser(
       document.getElementById("reg-email").value,
@@ -2990,13 +3362,13 @@ document.getElementById("register-form").addEventListener("submit", async (e) =>
     );
     auth.set(res.access_token);
     await bootApp();
-  } catch (ex) { alert(ex.message); }
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.remove("hidden");
+  }
 });
 
-document.getElementById("logout-btn").addEventListener("click", () => {
-  auth.clear();
-  showView("login");
-});
+document.getElementById("logout-btn").addEventListener("click", () => signOut());
 
 document.getElementById("refresh-btn").addEventListener("click", async () => {
   const btn = document.getElementById("refresh-btn");
@@ -3013,14 +3385,24 @@ document.getElementById("refresh-btn").addEventListener("click", async () => {
 async function bootApp() {
   try {
     const user = await apiFetch("/api/auth/me");
+    currentUser = user;
     document.getElementById("user-name").textContent = user.full_name || user.email.split("@")[0];
-    document.getElementById("user-role").textContent = user.role;
+    document.getElementById("user-role").textContent = ROLE_LABEL[user.role] || user.role;
+    document.querySelectorAll(".admin-only").forEach((el) => el.classList.toggle("hidden", user.role !== "admin"));
     if (!window.location.hash) window.location.hash = "#/dashboard";
     route();
   } catch {
-    auth.clear();
-    showView("login");
+    if (auth.token()) signOut();
   }
 }
 
-if (auth.token()) bootApp(); else showView("login");
+// Login-page options come from the server (self-registration, idle window).
+fetch(`${API}/api/auth/config`).then((r) => (r.ok ? r.json() : null)).then((cfg) => {
+  if (!cfg) return;
+  if (cfg.idle_timeout_minutes) session.idleMs = cfg.idle_timeout_minutes * 60 * 1000;
+  document.querySelectorAll(".auth-switch").forEach((el) => el.classList.toggle("hidden", !cfg.allow_self_registration));
+}).catch(() => {});
+
+// A token left over from days ago (or an idle tab) must not resume the session.
+if (auth.token() && !session.isStale()) bootApp();
+else { auth.clear(); showView("login"); }

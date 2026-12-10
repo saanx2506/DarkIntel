@@ -15,13 +15,23 @@ def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
 
 
-def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> str:
+def create_access_token(
+    subject: str,
+    extra: dict[str, Any] | None = None,
+    session_start: int | None = None,
+) -> str:
+    """Short-lived token (idle timeout). `ss` = session start (epoch seconds),
+    carried across refreshes so the absolute lifetime can be enforced."""
     now = datetime.now(timezone.utc)
+    start = session_start or int(now.timestamp())
+    hard_stop = datetime.fromtimestamp(start, timezone.utc) + timedelta(minutes=settings.JWT_EXPIRE_MINUTES)
+    exp = min(now + timedelta(minutes=settings.SESSION_IDLE_MINUTES), hard_stop)
     payload = {
+        **(extra or {}),
         "sub": subject,
         "iat": now,
-        "exp": now + timedelta(minutes=settings.JWT_EXPIRE_MINUTES),
-        **(extra or {}),
+        "exp": exp,
+        "ss": start,
     }
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 

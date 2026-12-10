@@ -20,9 +20,9 @@ async def run_search(user_id: int, term: str):
     db.commit()
     db.refresh(query)
     
-    # 2. Find which providers the user has configured keys for
+    # 2. Find which providers the organisation has configured keys for
+    #    (integrations are managed by administrators and shared by everyone)
     sources = db.query(SourceConfig).filter(
-        SourceConfig.user_id == user_id,
         SourceConfig.source_type.in_(PROVIDERS.keys()),
         SourceConfig.is_active == True
     ).all()

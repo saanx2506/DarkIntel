@@ -9,8 +9,8 @@ from .config import settings
 from .database import Base, engine, SessionLocal
 from .models import User
 from .security import hash_password
-from .routers import auth, sources, intel, search, adversaries
-from .services.ingestion import run_ingestion_for_user
+from .routers import auth, sources, intel, search, adversaries, users
+from .services.ingestion import run_ingestion  # noqa: F401
 
 
 async def _background_galaxy_check():
@@ -103,6 +103,7 @@ async def add_no_cache_headers(request, call_next):
     return response
 
 app.include_router(auth.router)
+app.include_router(users.router)
 app.include_router(sources.router)
 app.include_router(intel.router)
 app.include_router(search.router)

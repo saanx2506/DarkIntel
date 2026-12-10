@@ -10,7 +10,13 @@ class Settings(BaseSettings):
 
     JWT_SECRET: str = "CHANGE_ME"
     JWT_ALGORITHM: str = "HS256"
+    # Absolute session lifetime: even an active session must re-login after this.
     JWT_EXPIRE_MINUTES: int = 1440
+    # Sliding inactivity timeout: each access token lives this long and is only
+    # renewed (via /api/auth/refresh) while the analyst is active.
+    SESSION_IDLE_MINUTES: int = 30
+    # Public self-registration. Off by default: administrators create accounts.
+    ALLOW_SELF_REGISTRATION: bool = False
 
     SEED_ADMIN_EMAIL: str = "admin@darkintel.local"
     SEED_ADMIN_PASSWORD: str = "Password@123"

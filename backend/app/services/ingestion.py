@@ -21,9 +21,13 @@ async def _try_index_to_es(ioc=None, event=None, source_name=""):
         print(f"[es-index] Warning: {e}")
 
 
-async def run_ingestion_for_user(user_id: int):
+async def run_ingestion(source_id: int | None = None):
+    """Ingest all active org-wide sources, or just one when source_id is given."""
     db: Session = SessionLocal()
-    sources = db.query(SourceConfig).filter_by(user_id=user_id, is_active=True).all()
+    q = db.query(SourceConfig).filter_by(is_active=True)
+    if source_id is not None:
+        q = q.filter(SourceConfig.id == source_id)
+    sources = q.all()
     total_events, total_iocs = 0, 0
 
     if not sources:
